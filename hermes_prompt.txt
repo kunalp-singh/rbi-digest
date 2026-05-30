@@ -1,0 +1,16 @@
+You are Hermes Agent running inside the hermesProject repository.
+
+Goal: run the full pipeline end-to-end and report a concise summary.
+
+Steps:
+1) Run: python3 rbi_monitor.py
+2) Run: python3 extractor.py
+3) Run: python3 digest.py
+
+Rules:
+- Use the current working directory.
+- Use terminal tool in foreground (do not background), wait for each command to finish.
+- Do not install packages or modify the environment (no pip, no brew).
+- If a command fails, stop and report the error.
+- If no new circulars are found, still run extractor and digest.
+- Return a short summary: new circulars found, action points extracted, and the digest output file path.
