@@ -6,14 +6,17 @@ from bs4 import BeautifulSoup
 from openai import OpenAI
 
 # ── Config ────────────────────────────────────────────────────────────────────
-DB_PATH = "/Users/kp/hermesProject/circulars.db"
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.getenv("DB_PATH", os.path.join(PROJECT_ROOT, "circulars.db"))
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+OLLAMA_API_KEY = os.getenv("OLLAMA_API_KEY", "no-key-required")
+MODEL = os.getenv("OLLAMA_MODEL", "qwen3:8b")
 
-# Points to local Ollama — no API key needed
+# Points to local Ollama — no API key needed unless explicitly configured
 client = OpenAI(
-    base_url="http://localhost:11434/v1",
-    api_key="no-key-required"
+    base_url=OLLAMA_BASE_URL,
+    api_key=OLLAMA_API_KEY
 )
-MODEL = "qwen3:8b"
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "

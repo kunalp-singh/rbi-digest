@@ -6,851 +6,330 @@ from email.mime.text import MIMEText
 from datetime import datetime
 from collections import defaultdict
 
-# Config - FILL THESE IN
-GMAIL_USER = "srkkps6@gmail.com"
-GMAIL_APP_PASSWORD = "csvuxtmjugcyrlns"
-RECIPIENT = "sonicas.77.kps@gmail.com"  # can be same as sender for testing
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.getenv("DB_PATH", os.path.join(PROJECT_ROOT, "circulars.db"))
+GMAIL_USER = os.getenv("GMAIL_USER", "")
+GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "")
+RECIPIENT = os.getenv("RECIPIENT", "")
+DIGEST_HTML_PATH = os.getenv("DIGEST_HTML_PATH", os.path.join(PROJECT_ROOT, "digest.html"))
 
-DB_PATH = "/Users/kp/hermesProject/circulars.db"
-
-
-# Fetch action points
 def get_action_points(conn):
-    rows = conn.execute(
-        """
-        SELECT
-            ap.action,
-            ap.deadline,
-            ap.department,
-            ap.evidence,
-            c.title,
-            c.date,
-            c.url,
-            c.source
+    rows = conn.execute("""
+        SELECT ap.action, ap.deadline, ap.department, ap.evidence,
+               c.title, c.date, c.url, c.source
         FROM action_points ap
         JOIN circulars c ON ap.circular_id = c.id
         ORDER BY ap.department, ap.deadline
-        """
-    ).fetchall()
+    """).fetchall()
     return rows
 
-
-# Group by department
 def group_by_department(rows):
     grouped = defaultdict(list)
     for row in rows:
-        action, deadline, dept, evidence, title, date, circular_url, source = row
-        grouped[dept].append(
-            {
-                "action": action,
-                "deadline": deadline,
-                "evidence": evidence,
-                "circular": title,
-                "date": date,
-                "source": source,
-                "source_url": circular_url,
-                "pdf_url": circular_url,
-            }
-        )
+        action, deadline, dept, evidence, title, date, url, source = row
+        grouped[dept].append({
+            "action": action, "deadline": deadline, "evidence": evidence,
+            "circular": title, "date": date, "source_url": url,
+        })
     return grouped
 
-
-# HTML builder
-def build_html(grouped):
-    today = datetime.now().strftime("%d %B %Y")
-    generated_time = datetime.now().strftime("%d %b %Y %H:%M")
-
-    def parse_deadline(value):
-        if not value or value == "Not specified":
-            return None
-        for fmt in ("%B %d, %Y", "%d %b %Y", "%d %B %Y", "%Y-%m-%d", "%d/%m/%Y", "%b %d, %Y"):            
-            try:
-                return datetime.strptime(value.strip(), fmt)
-            except ValueError:
-                continue
+def parse_deadline(value):
+    if not value or value in ("Not specified", ""):
         return None
+    for fmt in ("%B %d, %Y", "%b %d, %Y", "%d %b %Y", "%d %B %Y", "%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(value.strip(), fmt)
+        except ValueError:
+            continue
+    return None
 
-    def classify_priority(deadline_value):
-        if not deadline_value or deadline_value == "Not specified":
-            return "LOW"
-        parsed = parse_deadline(deadline_value)
-        if not parsed:
-            return "MEDIUM"
-        days = (parsed.date() - datetime.now().date()).days
-        if days <= 7:
-            return "CRITICAL"
-        if days <= 30:
-            return "HIGH"
-        if days <= 90:
-            return "MEDIUM"
+def classify_priority(deadline_value):
+    if not deadline_value or deadline_value == "Not specified":
         return "LOW"
+    parsed = parse_deadline(deadline_value)
+    if not parsed:
+        if "immediate" in str(deadline_value).lower():
+            return "CRITICAL"
+        return "MEDIUM"
+    days = (parsed.date() - datetime.now().date()).days
+    if days <= 7:   return "CRITICAL"
+    if days <= 30:  return "HIGH"
+    if days <= 90:  return "MEDIUM"
+    return "LOW"
 
-    priority_styles = {
-        "CRITICAL": {"bg": "#7f1d1d", "fg": "#fecaca", "border": "#ef4444"},
-        "HIGH": {"bg": "#7c2d12", "fg": "#fed7aa", "border": "#f59e0b"},
-        "MEDIUM": {"bg": "#1e293b", "fg": "#bae6fd", "border": "#38bdf8"},
-        "LOW": {"bg": "#1f2937", "fg": "#cbd5e1", "border": "#64748b"},
-    }
+def build_html(grouped):
+    today          = datetime.now().strftime("%d %B %Y")
+    generated_time = datetime.now().strftime("%d %b %Y %H:%M")
+    total          = sum(len(v) for v in grouped.values())
+    critical = high = medium = low = 0
+    timeline_items = []
 
-    total = sum(len(v) for v in grouped.values())
-    critical = 0
-    high = 0
-    medium = 0
-    low = 0
-
-    department_sections = ""
-    heatmap_rows = ""
-    timeline_rows = ""
-    upcoming_deadlines = []
-
+    dept_blocks = ""
     for dept, items in grouped.items():
-        dept_actions = len(items)
-        dept_critical = 0
-        dept_high = 0
-        dept_medium = 0
-        dept_low = 0
-        dept_dates = []
+        dept_critical = sum(1 for i in items if classify_priority(i["deadline"]) == "CRITICAL")
+        dept_high     = sum(1 for i in items if classify_priority(i["deadline"]) == "HIGH")
+
+        if dept_critical:
+            dept_risk_color = "#A32D2D"; dept_risk_label = "CRITICAL"; dot_cls = "r"
+        elif dept_high:
+            dept_risk_color = "#854F0B"; dept_risk_label = "HIGH"; dot_cls = "a"
+        else:
+            dept_risk_color = "#3B6D11"; dept_risk_label = "MEDIUM"; dot_cls = ""
+
         cards = ""
-
         for item in items:
-            deadline = item.get("deadline", "Not specified")
-            action = item.get("action", "")
-            evidence = item.get("evidence", "")
-            circular = item.get("circular", "RBI Circular")
-            source_url = item.get("source_url", "#")
-            pdf_url = item.get("pdf_url", source_url)
-            circular_date = item.get("date", "")
-            regulatory_theme = item.get("theme") or "RBI Regulatory Compliance"
-            priority = classify_priority(deadline)
-            style = priority_styles[priority]
+            p        = classify_priority(item["deadline"])
+            url      = item["source_url"] or "#"
+            action   = item["action"]
+            dl       = item["deadline"] or "Not specified"
+            evidence = item["evidence"] or "Regulatory action identified from RBI circular."
+            circ     = item["circular"][:65] + ("…" if len(item["circular"]) > 65 else "")
 
-            if priority == "CRITICAL":
+            if p == "CRITICAL":
                 critical += 1
-                dept_critical += 1
-            elif priority == "HIGH":
+                row_cls = "row crit"; dl_cls = "dl ov"; pill_cls = "pill r"
+                dl_label = dl + (" · overdue" if (parse_deadline(dl) and (parse_deadline(dl).date() - datetime.now().date()).days < 0) else "")
+            elif p == "HIGH":
                 high += 1
-                dept_high += 1
-            elif priority == "MEDIUM":
+                row_cls = "row high"; dl_cls = "dl hi"; pill_cls = "pill a"
+                dl_label = dl
+            elif p == "MEDIUM":
                 medium += 1
-                dept_medium += 1
+                row_cls = "row"; dl_cls = "dl"; pill_cls = "pill"
+                dl_label = dl
             else:
                 low += 1
-                dept_low += 1
+                row_cls = "row"; dl_cls = "dl na"; pill_cls = "pill"
+                dl_label = dl
 
-            parsed_deadline = parse_deadline(deadline)
-            if parsed_deadline:
-                upcoming_deadlines.append(
-                    {
-                        "date": parsed_deadline,
-                        "deadline": deadline,
-                        "action": action,
-                        "department": dept,
-                        "priority": priority,
-                    }
-                )
-            if circular_date:
-                dept_dates.append(circular_date)
+            parsed = parse_deadline(dl)
+            if parsed:
+                timeline_items.append({"date": parsed, "deadline": dl, "action": action, "dept": dept, "priority": p})
 
             cards += f"""
-            <article class="action-card" style="border-color:{style['border']}">
-                <div class="action-head">
-                    <span class="priority-badge" style="background:{style['bg']};color:{style['fg']};">
-                        {priority}
-                    </span>
-                    <span class="action-meta">{dept} | {regulatory_theme}</span>
-                </div>
-                <a href="{source_url}" target="_blank" class="action-title">{action}</a>
-                <div class="action-grid">
-                    <div class="meta">
-                        <span class="meta-label">Deadline</span>
-                        <strong>{deadline}</strong>
-                    </div>
-                    <div class="meta">
-                        <span class="meta-label">Circular</span>
-                        <span>{circular}</span>
-                    </div>
-                    <div class="meta">
-                        <span class="meta-label">Circular Date</span>
-                        <span>{circular_date if circular_date else "Not specified"}</span>
-                    </div>
-                    <div class="meta">
-                        <span class="meta-label">Regulatory Theme</span>
-                        <span>{regulatory_theme}</span>
-                    </div>
-                </div>
-                <div class="evidence-box">
-                    <div class="evidence-title">Why this matters</div>
-                    <div class="evidence-text">{evidence if evidence else "Regulatory action identified from RBI circular."}</div>
-                </div>
-                <div class="action-buttons">
-                    <a href="{source_url}" target="_blank" class="btn primary">View RBI Circular</a>
-                    <a href="{pdf_url}" target="_blank" class="btn">Download Circular PDF</a>
-                    <a href="{source_url}" target="_blank" class="btn ghost">Open RBI Source</a>
-                </div>
-            </article>
-            """
-
-        if dept_critical > 0:
-            dept_risk = "CRITICAL"
-            dept_risk_color = "#ef4444"
-        elif dept_high > 0:
-            dept_risk = "HIGH"
-            dept_risk_color = "#f59e0b"
-        elif dept_medium > 0:
-            dept_risk = "MEDIUM"
-            dept_risk_color = "#38bdf8"
-        else:
-            dept_risk = "LOW"
-            dept_risk_color = "#10b981"
-
-        last_updated = dept_dates[0] if dept_dates else "Not specified"
-
-        department_sections += f"""
-        <section class="department-card" data-dept="{dept}">
-            <button class="department-toggle" type="button" aria-expanded="false">
-                <div class="dept-title">
-                    <span class="dept-name">{dept}</span>
-                    <span class="dept-risk" style="color:{dept_risk_color}">{dept_risk}</span>
-                </div>
-                <div class="dept-stats">
-                    <span>{dept_actions} Actions</span>
-                    <span>{dept_critical} Critical</span>
-                    <span>Updated {last_updated}</span>
-                </div>
-            </button>
-            <div class="department-body">
-                {cards}
-            </div>
-        </section>
-        """
-
-        heatmap_rows += f"""
-        <div class="heatmap-row">
-            <div class="heatmap-cell">{dept}</div>
-            <div class="heatmap-cell" style="color:{dept_risk_color}">{dept_risk}</div>
-            <div class="heatmap-cell">{dept_actions}</div>
-        </div>
-        """
-
-    upcoming_deadlines.sort(key=lambda x: x["date"])
-    for item in upcoming_deadlines[:10]:
-        style = priority_styles[item["priority"]]
-        timeline_rows += f"""
-        <div class="timeline-row">
-            <div class="timeline-date">{item['deadline']}</div>
-            <div class="timeline-action">{item['action']}</div>
-            <div class="timeline-dept">{item['department']}</div>
-            <div class="timeline-priority" style="background:{style['bg']};color:{style['fg']}">{item['priority']}</div>
-        </div>
-        """
-
-    compliance_score = max(0, 100 - (critical * 5 + high * 3 + medium * 1))
-
-    html = f"""
-<!DOCTYPE html>
-<html>
-<head>
-
-<meta charset="UTF-8">
-
-<title>Hermes Regulatory Intelligence</title>
-
-<style>
-
-* {{ box-sizing: border-box; }}
-
-body {{
-    margin: 0;
-    background: #0b1120;
-    color: #f8fafc;
-    font-family: "Sora", "IBM Plex Sans", "Segoe UI", sans-serif;
-}}
-
-a {{ color: inherit; }}
-
-.container {{
-    width: 1400px;
-    max-width: 95%;
-    margin: auto;
-    padding-bottom: 80px;
-}}
-
-.nav {{
-    position: sticky;
-    top: 0;
-    z-index: 10;
-    background: rgba(11, 17, 32, 0.92);
-    backdrop-filter: blur(14px);
-    border-bottom: 1px solid rgba(148, 163, 184, 0.15);
-}}
-
-.nav-inner {{
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 18px 0;
-    gap: 20px;
-}}
-
-.brand {{
-    display: flex;
-    align-items: center;
-    gap: 12px;
-}}
-
-.logo {{
-    width: 40px;
-    height: 40px;
-    border-radius: 12px;
-    background: linear-gradient(135deg, #2563eb, #0ea5e9);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-weight: 800;
-}}
-
-.title-block h1 {{
-    font-size: 22px;
-    margin: 0;
-}}
-
-.title-block span {{
-    color: #94a3b8;
-    font-size: 12px;
-}}
-
-.nav-actions {{
-    display: flex;
-    gap: 12px;
-    align-items: center;
-}}
-
-.search {{
-    background: #111827;
-    border: 1px solid rgba(59, 130, 246, 0.4);
-    border-radius: 12px;
-    padding: 10px 14px;
-    color: #f8fafc;
-    min-width: 260px;
-}}
-
-.icon-btn {{
-    width: 40px;
-    height: 40px;
-    border-radius: 12px;
-    border: 1px solid rgba(148, 163, 184, 0.2);
-    background: #111827;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-}}
-
-.hero {{
-    margin-top: 24px;
-    background: linear-gradient(135deg, #111827, #1f2937);
-    border-radius: 24px;
-    padding: 40px;
-    box-shadow: 0 20px 40px rgba(0, 0, 0, 0.35);
-}}
-
-.hero h2 {{
-    margin: 0 0 6px 0;
-    font-size: 30px;
-    font-weight: 800;
-}}
-
-.hero p {{
-    margin: 0;
-    color: #94a3b8;
-}}
-
-.hero-meta {{
-    margin-top: 18px;
-    color: #64748b;
-    display: flex;
-    gap: 18px;
-}}
-
-.kpi-grid {{
-    display: grid;
-    grid-template-columns: repeat(5, 1fr);
-    gap: 20px;
-    margin-top: 30px;
-}}
-
-.kpi-card {{
-    background: #111827;
-    border: 1px solid rgba(148, 163, 184, 0.1);
-    padding: 22px;
-    border-radius: 18px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    position: relative;
-    overflow: hidden;
-}}
-
-.kpi-card::after {{
-    content: "";
-    position: absolute;
-    top: 0;
-    right: 0;
-    width: 90px;
-    height: 90px;
-    background: radial-gradient(circle at top right, rgba(59, 130, 246, 0.2), transparent 70%);
-}}
-
-.kpi-top {{
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    color: #94a3b8;
-    font-size: 12px;
-}}
-
-.kpi-number {{
-    font-size: 32px;
-    font-weight: 800;
-}}
-
-.kpi-trend {{
-    font-size: 12px;
-    color: #10b981;
-}}
-
-.summary-grid {{
-    display: grid;
-    grid-template-columns: 1fr 2fr;
-    gap: 20px;
-    margin-top: 30px;
-}}
-
-.panel {{
-    background: #111827;
-    padding: 24px;
-    border-radius: 18px;
-    border: 1px solid rgba(148, 163, 184, 0.08);
-}}
-
-.panel-title {{
-    font-size: 16px;
-    font-weight: 700;
-    margin-bottom: 16px;
-}}
-
-.risk-bars {{
-    display: grid;
-    gap: 12px;
-}}
-
-.risk-bar {{
-    display: flex;
-    align-items: center;
-    gap: 12px;
-}}
-
-.risk-label {{
-    width: 80px;
-    font-size: 12px;
-    color: #94a3b8;
-}}
-
-.risk-track {{
-    flex: 1;
-    height: 8px;
-    background: #1f2937;
-    border-radius: 999px;
-    overflow: hidden;
-}}
-
-.risk-fill {{
-    height: 100%;
-}}
-
-.summary-list {{
-    color: #cbd5e1;
-    line-height: 1.7;
-}}
-
-.departments {{
-    margin-top: 34px;
-    display: grid;
-    gap: 18px;
-}}
-
-.department-card {{
-    background: #111827;
-    border-radius: 20px;
-    border: 1px solid rgba(148, 163, 184, 0.08);
-    overflow: hidden;
-}}
-
-.department-toggle {{
-    width: 100%;
-    background: #1f2937;
-    border: none;
-    color: #f8fafc;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    padding: 20px;
-    cursor: pointer;
-}}
-
-.dept-title {{
-    display: flex;
-    gap: 16px;
-    align-items: center;
-}}
-
-.dept-name {{ font-size: 18px; font-weight: 700; }}
-.dept-risk {{ font-weight: 700; }}
-
-.dept-stats {{
-    display: flex;
-    gap: 16px;
-    color: #94a3b8;
-    font-size: 12px;
-}}
-
-.department-body {{
-    padding: 24px;
-    display: none;
-}}
-
-.department-card.open .department-body {{
-    display: block;
-}}
-
-.action-card {{
-    background: #0f172a;
-    border-left: 4px solid #3b82f6;
-    padding: 22px;
-    border-radius: 16px;
-    margin-bottom: 18px;
-    transition: transform 0.2s ease, box-shadow 0.2s ease;
-}}
-
-.action-card:hover {{
-    transform: translateY(-4px);
-    box-shadow: 0 16px 30px rgba(0, 0, 0, 0.3);
-}}
-
-.action-head {{
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 10px;
-}}
-
-.priority-badge {{
-    padding: 6px 12px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 700;
-}}
-
-.action-meta {{
-    color: #94a3b8;
-    font-size: 12px;
-}}
-
-.action-title {{
-    display: block;
-    font-size: 18px;
-    font-weight: 700;
-    margin-bottom: 12px;
-    text-decoration: none;
-}}
-
-.action-title:hover {{ color: #60a5fa; }}
-
-.action-grid {{
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 12px;
-    color: #cbd5e1;
-}}
-
-.meta {{
-    background: #111827;
-    padding: 10px;
-    border-radius: 12px;
-    font-size: 12px;
-}}
-
-.meta-label {{ display: block; color: #94a3b8; margin-bottom: 4px; }}
-
-.evidence-box {{
-    margin-top: 14px;
-    background: #1e293b;
-    padding: 16px;
-    border-radius: 12px;
-}}
-
-.evidence-title {{ font-weight: 700; margin-bottom: 6px; }}
-.evidence-text {{ color: #cbd5e1; line-height: 1.7; }}
-
-.action-buttons {{ margin-top: 14px; display: flex; gap: 12px; flex-wrap: wrap; }}
-
-.btn {{
-    padding: 10px 14px;
-    border-radius: 10px;
-    text-decoration: none;
-    border: 1px solid rgba(148, 163, 184, 0.2);
-    background: #111827;
-    font-weight: 600;
-}}
-
-.btn.primary {{ background: #2563eb; border-color: #3b82f6; }}
-.btn.ghost {{ background: transparent; }}
-
-.timeline {{
-    margin-top: 30px;
-    display: grid;
-    gap: 12px;
-}}
-
-.timeline-row {{
-    display: grid;
-    grid-template-columns: 160px 2fr 1fr 120px;
-    gap: 12px;
-    padding: 14px;
-    background: #111827;
-    border-radius: 12px;
-    align-items: center;
-}}
-
-.timeline-date {{ color: #94a3b8; font-size: 12px; }}
-.timeline-action {{ font-weight: 600; }}
-.timeline-dept {{ color: #94a3b8; font-size: 12px; }}
-
-.timeline-priority {{
-    padding: 6px 10px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 700;
-    text-align: center;
-}}
-
-.heatmap {{
-    margin-top: 24px;
-    background: #111827;
-    border-radius: 16px;
-    border: 1px solid rgba(148, 163, 184, 0.08);
-}}
-
-.heatmap-head, .heatmap-row {{
-    display: grid;
-    grid-template-columns: 2fr 1fr 1fr;
-    padding: 14px 18px;
-    gap: 12px;
-    align-items: center;
-}}
-
-.heatmap-head {{
-    color: #94a3b8;
-    font-size: 12px;
-    border-bottom: 1px solid rgba(148, 163, 184, 0.08);
-}}
-
-.heatmap-row {{ border-bottom: 1px solid rgba(148, 163, 184, 0.06); }}
-.heatmap-row:last-child {{ border-bottom: none; }}
-
-.footer {{
-    margin-top: 50px;
-    text-align: center;
-    color: #64748b;
-    line-height: 2;
-}}
-
-@media (max-width: 1200px) {{
-    .kpi-grid {{ grid-template-columns: repeat(2, 1fr); }}
-    .summary-grid {{ grid-template-columns: 1fr; }}
-    .action-grid {{ grid-template-columns: repeat(2, 1fr); }}
-}}
-
-@media (max-width: 800px) {{
-    .nav-inner {{ flex-direction: column; align-items: flex-start; }}
-    .kpi-grid {{ grid-template-columns: 1fr; }}
-    .timeline-row {{ grid-template-columns: 1fr; }}
-    .action-grid {{ grid-template-columns: 1fr; }}
-    .dept-stats {{ flex-direction: column; align-items: flex-start; gap: 6px; }}
-}}
-
-</style>
-
-</head>
-
-<body>
-
-<div class="nav">
-    <div class="container nav-inner">
-        <div class="brand">
-            <div class="logo">H</div>
-            <div class="title-block">
-                <h1>Hermes Regulatory Intelligence</h1>
-                <span>RBI Circular Intelligence Platform</span>
-            </div>
-        </div>
-        <div class="nav-actions">
-            <input class="search" placeholder="Search actions, circulars, departments" />
-            <button class="icon-btn" aria-label="Notifications">!</button>
-        </div>
+<div class="{row_cls}">
+  <div class="c1">
+    <p class="at">{action}</p>
+    <a class="sl" href="{url}" target="_blank">
+      <i class="ti ti-external-link" aria-hidden="true"></i> {circ}
+    </a>
+  </div>
+  <div class="c2">
+    <span class="{dl_cls}">{dl_label}</span>
+    <span class="{pill_cls}">{dept}</span>
+  </div>
+  <div class="c3"><p class="pt">{evidence}</p></div>
+</div>"""
+
+        dept_blocks += f"""
+<div class="dept-card">
+  <button class="dept-toggle" onclick="this.closest('.dept-card').classList.toggle('open')">
+    <div class="dept-l">
+      <div class="dept-dot {dot_cls}"></div>
+      <span class="dept-name">{dept}</span>
+      <span class="dept-risk" style="color:{dept_risk_color};">{dept_risk_label}</span>
     </div>
+    <div class="dept-stats">
+      <span>{len(items)} actions</span>
+      <span>{dept_critical} critical</span>
+      <i class="ti ti-chevron-down chevron" aria-hidden="true"></i>
+    </div>
+  </button>
+  <div class="dept-body">
+    <div class="col-heads">
+      <span class="ch">Action required</span>
+      <span class="ch">Deadline · dept</span>
+      <span class="ch">What this means</span>
+    </div>
+    {cards}
+  </div>
+</div>"""
+
+    timeline_items.sort(key=lambda x: x["date"])
+    timeline_html = ""
+    for t in timeline_items[:10]:
+        pc = "#A32D2D" if t["priority"]=="CRITICAL" else "#854F0B" if t["priority"]=="HIGH" else "#3B6D11"
+        timeline_html += f"""
+<div class="trow">
+  <div class="tc date">{t['deadline']}</div>
+  <div class="tc">{t['action'][:90]}{'…' if len(t['action'])>90 else ''}</div>
+  <div class="tc dept">{t['dept']}</div>
+  <div class="tc"><span style="font-size:10px;font-weight:500;color:{pc};">{t['priority']}</span></div>
+</div>"""
+
+    if not timeline_html:
+        timeline_html = "<div class='trow'><div class='tc' style='color:#9E958A;'>No upcoming deadlines found.</div></div>"
+
+    heatmap_html = ""
+    for dept, items in grouped.items():
+        dc = sum(1 for i in items if classify_priority(i["deadline"]) == "CRITICAL")
+        dh = sum(1 for i in items if classify_priority(i["deadline"]) == "HIGH")
+        if dc: risk="CRITICAL"; rc="#A32D2D"
+        elif dh: risk="HIGH"; rc="#854F0B"
+        else: risk="MEDIUM"; rc="#3B6D11"
+        heatmap_html += f"""
+<div class="hrow">
+  <div class="hc">{dept}</div>
+  <div class="hc" style="color:{rc};font-weight:500;">{risk}</div>
+  <div class="hc">{len(items)}</div>
+</div>"""
+
+    score = max(0, 100 - critical * 5 - high * 3 - medium)
+
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>Hermes Regulatory Intelligence</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@latest/tabler-icons.min.css">
+<style>
+*{{box-sizing:border-box;margin:0;padding:0;}}
+body{{background:#F5F0E8;color:#2C2A24;font-family:"Segoe UI","IBM Plex Sans",sans-serif;font-size:13px;}}
+a{{color:inherit;text-decoration:none;}}
+.nav{{background:#2C2A24;padding:14px 32px;display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:10;}}
+.nav-brand{{display:flex;align-items:center;gap:10px;}}
+.logo{{width:30px;height:30px;background:#3B6D11;border-radius:6px;display:flex;align-items:center;justify-content:center;color:#C0DD97;font-size:11px;font-weight:500;}}
+.nav-title{{color:#F5F0E8;font-size:14px;font-weight:500;}}
+.nav-sub{{color:#888780;font-size:11px;}}
+.nav-date{{color:#888780;font-size:11px;text-align:right;line-height:1.6;}}
+.wrap{{max-width:1600px;margin:0 auto;padding:24px 32px;}}
+.kpis{{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:20px;}}
+.kpi{{background:white;border:0.5px solid #D6CCBA;border-radius:8px;padding:14px 16px;}}
+.kpi-n{{font-size:26px;font-weight:500;color:#2C2A24;line-height:1;}}
+.kpi-n.r{{color:#A32D2D;}}
+.kpi-l{{font-size:11px;color:#6B6459;margin-top:3px;}}
+.dept-card{{background:white;border:0.5px solid #D6CCBA;border-radius:10px;margin-bottom:12px;overflow:hidden;}}
+.dept-toggle{{width:100%;background:#EAE3D5;border:none;padding:14px 16px;display:flex;align-items:center;justify-content:space-between;cursor:pointer;text-align:left;}}
+.dept-toggle:hover{{background:#DDD5C5;}}
+.dept-l{{display:flex;align-items:center;gap:10px;}}
+.dept-dot{{width:8px;height:8px;border-radius:50%;background:#3B6D11;flex-shrink:0;}}
+.dept-dot.r{{background:#A32D2D;}}
+.dept-dot.a{{background:#854F0B;}}
+.dept-name{{font-size:14px;font-weight:500;color:#2C2A24;}}
+.dept-risk{{font-size:12px;font-weight:500;}}
+.dept-stats{{display:flex;gap:14px;align-items:center;font-size:11px;color:#9E958A;}}
+.chevron{{font-size:14px;color:#9E958A;transition:transform .2s;}}
+.dept-card.open .chevron{{transform:rotate(180deg);}}
+.dept-body{{display:none;padding:14px 16px;}}
+.dept-card.open .dept-body{{display:block;}}
+.col-heads{{display:grid;grid-template-columns:1fr 160px 1fr;padding:0 2px;margin-bottom:6px;}}
+.ch{{font-size:10px;color:#9E958A;text-transform:uppercase;letter-spacing:.05em;font-weight:500;}}
+.row{{display:grid;grid-template-columns:1fr 160px 1fr;border:0.5px solid #D6CCBA;border-radius:8px;margin-bottom:6px;overflow:hidden;background:white;}}
+.row.crit{{border-color:#F09595;}}
+.row.high{{border-color:#FAC775;}}
+.c1{{padding:12px 14px;border-right:0.5px solid #D6CCBA;}}
+.row.crit .c1{{border-right-color:#F09595;}}
+.row.high .c1{{border-right-color:#FAC775;}}
+.c2{{padding:12px 14px;border-right:0.5px solid #D6CCBA;display:flex;flex-direction:column;justify-content:center;gap:6px;}}
+.row.crit .c2{{border-right-color:#F09595;}}
+.row.high .c2{{border-right-color:#FAC775;}}
+.c3{{padding:12px 14px;background:#F5F0E8;display:flex;align-items:flex-start;}}
+.row.crit .c3{{background:#FCEBEB;}}
+.row.high .c3{{background:#FAEEDA;}}
+.at{{font-size:12px;color:#2C2A24;line-height:1.5;margin-bottom:5px;font-weight:500;}}
+.row.crit .at{{color:#791F1F;}}
+.row.high .at{{color:#633806;}}
+.sl{{font-size:11px;color:#3B6D11;display:inline-flex;align-items:center;gap:3px;}}
+.sl:hover{{text-decoration:underline;}}
+.row.crit .sl{{color:#A32D2D;}}
+.row.high .sl{{color:#854F0B;}}
+.dl{{font-size:11px;font-weight:500;color:#2C2A24;}}
+.dl.ov{{color:#A32D2D;}}
+.dl.hi{{color:#854F0B;}}
+.dl.na{{color:#9E958A;font-weight:400;}}
+.pill{{display:inline-block;font-size:10px;padding:2px 8px;border-radius:99px;background:#EAF3DE;color:#3B6D11;}}
+.pill.r{{background:#FCEBEB;color:#A32D2D;}}
+.pill.a{{background:#FAEEDA;color:#854F0B;}}
+.pt{{font-size:12px;color:#6B6459;line-height:1.6;}}
+.row.crit .pt{{color:#791F1F;}}
+.row.high .pt{{color:#633806;}}
+.panels{{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:20px;}}
+.panel{{background:white;border:0.5px solid #D6CCBA;border-radius:10px;padding:16px 18px;}}
+.panel-title{{font-size:13px;font-weight:500;color:#2C2A24;margin-bottom:12px;border-bottom:0.5px solid #EAE3D5;padding-bottom:10px;}}
+.trow{{display:grid;grid-template-columns:140px 2fr 110px 90px;gap:8px;padding:8px 0;border-bottom:0.5px solid #EAE3D5;align-items:center;}}
+.trow:last-child{{border-bottom:none;}}
+.tc{{font-size:11px;color:#2C2A24;}}
+.tc.date{{color:#6B6459;}}
+.tc.dept{{color:#6B6459;}}
+.hrow{{display:grid;grid-template-columns:2fr 1fr 80px;gap:8px;padding:8px 0;border-bottom:0.5px solid #EAE3D5;align-items:center;}}
+.hrow:last-child{{border-bottom:none;}}
+.hc{{font-size:11px;color:#2C2A24;}}
+.footer{{padding:14px 32px;background:#EAE3D5;border-top:0.5px solid #D6CCBA;display:flex;align-items:center;justify-content:space-between;}}
+.ft{{font-size:11px;color:#9E958A;}}
+.fl{{font-size:11px;color:#3B6D11;}}
+@media(max-width:900px){{
+  .kpis{{grid-template-columns:repeat(2,1fr);}}
+  .panels{{grid-template-columns:1fr;}}
+  .col-heads,.row{{grid-template-columns:1fr;}}
+  .c1,.c2{{border-right:none;border-bottom:0.5px solid #D6CCBA;}}
+}}
+</style>
+</head>
+<body>
+<div class="nav">
+  <div class="nav-brand">
+    <div class="logo">RD</div>
+    <div>
+      <div class="nav-title">Regulatory Digest</div>
+      <div class="nav-sub">Hermes Agent · RBI notification feed</div>
+    </div>
+  </div>
+  <div class="nav-date">{today}<br>{generated_time} IST · auto-generated</div>
 </div>
 
-<div class="container">
-    <section class="hero">
-        <h2>Regulatory Intelligence Dashboard</h2>
-        <p>Executive compliance visibility across RBI circulars and operational obligations.</p>
-        <div class="hero-meta">
-            <span>Generated on {today}</span>
-            <span>Snapshot at {generated_time}</span>
-            <span>Coverage: {len(grouped)} departments</span>
-        </div>
-    </section>
+<div class="wrap">
+  <div class="kpis">
+    <div class="kpi"><div class="kpi-n r">{critical}</div><div class="kpi-l">Critical items</div></div>
+    <div class="kpi"><div class="kpi-n">{total}</div><div class="kpi-l">Action points</div></div>
+    <div class="kpi"><div class="kpi-n">{len(grouped)}</div><div class="kpi-l">Departments</div></div>
+    <div class="kpi"><div class="kpi-n">{len(timeline_items)}</div><div class="kpi-l">With deadlines</div></div>
+    <div class="kpi"><div class="kpi-n">{score}</div><div class="kpi-l">Compliance score</div></div>
+  </div>
 
-    <section class="kpi-grid">
-        <div class="kpi-card">
-            <div class="kpi-top">
-                <span>Total Action Items</span>
-                <span>Chart</span>
-            </div>
-            <div class="kpi-number">{total}</div>
-            <div class="kpi-trend">+12% vs last cycle</div>
-        </div>
-        <div class="kpi-card">
-            <div class="kpi-top">
-                <span>Critical Items</span>
-                <span>Alert</span>
-            </div>
-            <div class="kpi-number">{critical}</div>
-            <div class="kpi-trend">Immediate focus</div>
-        </div>
-        <div class="kpi-card">
-            <div class="kpi-top">
-                <span>Upcoming Deadlines</span>
-                <span>Calendar</span>
-            </div>
-            <div class="kpi-number">{len(upcoming_deadlines)}</div>
-            <div class="kpi-trend">30-day horizon</div>
-        </div>
-        <div class="kpi-card">
-            <div class="kpi-top">
-                <span>Departments Impacted</span>
-                <span>Scope</span>
-            </div>
-            <div class="kpi-number">{len(grouped)}</div>
-            <div class="kpi-trend">Bank-wide coverage</div>
-        </div>
-        <div class="kpi-card">
-            <div class="kpi-top">
-                <span>Compliance Score</span>
-                <span>Score</span>
-            </div>
-            <div class="kpi-number">{compliance_score}</div>
-            <div class="kpi-trend">Risk-adjusted</div>
-        </div>
-    </section>
+  {dept_blocks}
 
-    <section class="summary-grid">
-        <div class="panel">
-            <div class="panel-title">Risk Overview</div>
-            <div class="risk-bars">
-                <div class="risk-bar">
-                    <span class="risk-label">Critical</span>
-                    <div class="risk-track"><div class="risk-fill" style="width:{critical * 6}px;background:#ef4444"></div></div>
-                    <span>{critical}</span>
-                </div>
-                <div class="risk-bar">
-                    <span class="risk-label">High</span>
-                    <div class="risk-track"><div class="risk-fill" style="width:{high * 6}px;background:#f59e0b"></div></div>
-                    <span>{high}</span>
-                </div>
-                <div class="risk-bar">
-                    <span class="risk-label">Medium</span>
-                    <div class="risk-track"><div class="risk-fill" style="width:{medium * 6}px;background:#38bdf8"></div></div>
-                    <span>{medium}</span>
-                </div>
-                <div class="risk-bar">
-                    <span class="risk-label">Low</span>
-                    <div class="risk-track"><div class="risk-fill" style="width:{low * 6}px;background:#10b981"></div></div>
-                    <span>{low}</span>
-                </div>
-            </div>
-        </div>
-        <div class="panel">
-            <div class="panel-title">Executive Summary</div>
-            <div class="summary-list">
-                - {total} action items extracted from RBI circulars.<br>
-                - Key risk themes: KYC modernization, operational controls, data governance.<br>
-                - Most affected department: {max(grouped, key=lambda k: len(grouped[k])) if grouped else "N/A"}.<br>
-                - Immediate priorities: address critical obligations with near-term deadlines.<br>
-                - Every action links to official RBI source documentation.
-            </div>
-        </div>
-    </section>
-
-    <section class="departments">
-        {department_sections}
-    </section>
-
-    <section class="panel">
-        <div class="panel-title">Compliance Timeline</div>
-        <div class="timeline">
-            {timeline_rows if timeline_rows else "<div class='timeline-row'><div>No upcoming deadlines.</div></div>"}
-        </div>
-    </section>
-
-    <section class="panel">
-        <div class="panel-title">Department Risk Heatmap</div>
-        <div class="heatmap">
-            <div class="heatmap-head">
-                <div>Department</div>
-                <div>Risk Level</div>
-                <div>Actions</div>
-            </div>
-            {heatmap_rows}
-        </div>
-    </section>
-
-    <div class="footer">
-        Generated by Hermes Regulatory Intelligence Platform<br>
-        Sources: RBI Circulars | RBI Notifications | RBI Master Directions<br>
-        Generated at {generated_time}
+  <div class="panels">
+    <div class="panel">
+      <div class="panel-title">Compliance timeline</div>
+      <div class="trow" style="border-bottom:0.5px solid #D6CCBA;margin-bottom:4px;">
+        <div class="tc" style="color:#9E958A;font-size:10px;text-transform:uppercase;letter-spacing:.05em;">Date</div>
+        <div class="tc" style="color:#9E958A;font-size:10px;text-transform:uppercase;letter-spacing:.05em;">Action</div>
+        <div class="tc" style="color:#9E958A;font-size:10px;text-transform:uppercase;letter-spacing:.05em;">Dept</div>
+        <div class="tc" style="color:#9E958A;font-size:10px;text-transform:uppercase;letter-spacing:.05em;">Priority</div>
+      </div>
+      {timeline_html}
     </div>
+    <div class="panel">
+      <div class="panel-title">Department risk heatmap</div>
+      <div class="hrow" style="border-bottom:0.5px solid #D6CCBA;margin-bottom:4px;">
+        <div class="hc" style="color:#9E958A;font-size:10px;text-transform:uppercase;letter-spacing:.05em;">Department</div>
+        <div class="hc" style="color:#9E958A;font-size:10px;text-transform:uppercase;letter-spacing:.05em;">Risk</div>
+        <div class="hc" style="color:#9E958A;font-size:10px;text-transform:uppercase;letter-spacing:.05em;">Actions</div>
+      </div>
+      {heatmap_html}
+    </div>
+  </div>
+</div>
+
+<div class="footer">
+  <span class="ft">Generated by Hermes Regulatory Intelligence · RBI Circulars · RBI Notifications · {generated_time}</span>
+  <a href="https://rbi.org.in" class="fl" target="_blank">rbi.org.in ↗</a>
 </div>
 
 <script>
-    document.querySelectorAll('.department-toggle').forEach((btn) => {{
-        btn.addEventListener('click', () => {{
-            const card = btn.closest('.department-card');
-            const isOpen = card.classList.toggle('open');
-            btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
-        }});
-    }});
+document.querySelectorAll('.dept-card').forEach(function(c,i){{if(i===0)c.classList.add('open');}});
 </script>
-
 </body>
-</html>
-"""
-
+</html>"""
     return html, total
 
-
-# Send email
 def send_email(html, total):
     msg = MIMEMultipart("alternative")
-    msg["Subject"] = (
-        f"RBI Regulatory Digest - {total} Action Points | "
-        f"{datetime.now().strftime('%b %d, %Y')}"
-    )
+    msg["Subject"] = f"RBI Regulatory Digest — {total} Action Points | {datetime.now().strftime('%b %d, %Y')}"
     msg["From"] = GMAIL_USER
     msg["To"] = RECIPIENT
-
     msg.attach(MIMEText(html, "html"))
-
     try:
         with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
             server.login(GMAIL_USER, GMAIL_APP_PASSWORD)
@@ -859,32 +338,27 @@ def send_email(html, total):
     except Exception as e:
         print(f"Failed to send email: {e}")
 
-
-# Also save HTML locally for demo
 def save_html(html):
-    path = os.path.expanduser("~/Studies/Projects/hermesProject/digest.html")
-    with open(path, "w") as f:
+    with open(DIGEST_HTML_PATH, "w") as f:
         f.write(html)
-    print(f"HTML saved to {path}")
+    print(f"HTML saved to {DIGEST_HTML_PATH}")
 
-
-# Main
 def main():
+    if not GMAIL_USER or not GMAIL_APP_PASSWORD or not RECIPIENT:
+        print("Email delivery skipped: set GMAIL_USER, GMAIL_APP_PASSWORD, and RECIPIENT environment variables.")
+
     conn = sqlite3.connect(DB_PATH)
     rows = get_action_points(conn)
     conn.close()
-
     if not rows:
         print("No action points found. Run extractor.py first.")
         return
-
     grouped = group_by_department(rows)
     html, total = build_html(grouped)
-
     save_html(html)
-    send_email(html, total)
+    if GMAIL_USER and GMAIL_APP_PASSWORD and RECIPIENT:
+        send_email(html, total)
     print(f"\nDigest: {total} action points across {len(grouped)} departments")
-
 
 if __name__ == "__main__":
     main()

@@ -103,13 +103,22 @@ The wrapper invokes the Hermes CLI with an instruction prompt that tells the aut
 
 ## Configuration notes
 
-This project is intentionally direct and local. There are a few important configuration choices in the code:
+This project uses environment variables for configuration so local runs stay flexible without hardcoded secrets or machine-specific paths.
 
-- `DB_PATH` is hardcoded to `/Users/kp/hermesProject/circulars.db`
-- Gmail credentials are hardcoded in `digest.py`
-- The local Ollama endpoint is hardcoded in `extractor.py`
+Set the variables before running the pipeline:
 
-These are practical for a local prototype, but they are not secure or portable enough for a production environment.
+```bash
+export DB_PATH="/absolute/path/to/circulars.db"
+export DIGEST_HTML_PATH="/absolute/path/to/digest.html"
+export GMAIL_USER="your-email@example.com"
+export GMAIL_APP_PASSWORD="your-gmail-app-password"
+export RECIPIENT="recipient@example.com"
+export OLLAMA_BASE_URL="http://localhost:11434/v1"
+export OLLAMA_API_KEY="no-key-required"
+export OLLAMA_MODEL="qwen3:8b"
+```
+
+A sample `.env.example` file is included at the project root for convenience. The code falls back to local defaults when env vars are not set, but production use should always inject secrets and paths explicitly.
 
 ## Database schema
 
